@@ -1,180 +1,113 @@
 # CyberGuard — UML Class Diagram
 
-**Version:** 0.3 — Draft
-
-## 1. Purpose
-
-This document describes the initial Java-oriented class design of CyberGuard, including attributes, methods, and relationships.
-
-## 2. UML Class Diagram
+## Java domain design
 
 ```mermaid
 classDiagram
     direction TB
 
     class EventSource {
-        +UUID id
-        +String name
-        +boolean active
-        +LocalDateTime createdAt
-        +enable() void
-        +disable() void
+        -String id
+        -String name
+        -boolean active
+        -Instant createdAt
         +isActive() boolean
     }
 
     class SecurityEvent {
-        +UUID id
-        +String externalEventId
-        +String eventType
-        +String sourceIp
-        +String payloadJson
-        +LocalDateTime occurredAt
-        +LocalDateTime receivedAt
-        +isOfType(String type) boolean
+        -UUID id
+        -String sourceId
+        -String externalEventId
+        -String eventType
+        -String sourceIp
+        -Instant occurredAt
+        -Instant receivedAt
     }
 
     class DetectionRule {
-        +UUID id
-        +String name
-        +String eventType
-        +String groupByField
-        +int threshold
-        +int windowSeconds
-        +String initialSeverity
-        +boolean enabled
+        -UUID id
+        -String name
+        -String eventType
+        -int threshold
+        -int windowSeconds
+        -Severity initialSeverity
+        -boolean enabled
         +appliesTo(String eventType) boolean
-        +thresholdReached(int count) boolean
-        +enable() void
-        +disable() void
     }
 
     class Alert {
-        +UUID id
-        +UUID detectionRuleId
-        +UUID assignedAnalystId
-        +String description
-        +String status
-        +String initialSeverity
-        +String reviewedSeverity
-        +LocalDateTime detectedAt
-        +List~UUID~ evidenceEventIds
-        +List~AlertHistoryEntry~ history
-        +changeStatus(String status, UUID analystId) void
-        +reviewSeverity(String severity, String justification, UUID analystId) void
-        +addEvidence(UUID eventId) void
+        -UUID id
+        -UUID detectionRuleId
+        -UUID assignedAnalystId
+        -AlertStatus status
+        -Severity initialSeverity
+        -Severity reviewedSeverity
+        -Instant detectedAt
+        -Set~UUID~ evidenceEventIds
+        +effectiveSeverity() Severity
+        +changeStatus(AlertStatus target, UUID analystId, Instant changedAt) AlertHistoryEntry
+        +reviewSeverity(Severity severity, String justification, UUID analystId, Instant changedAt) AlertHistoryEntry
     }
 
     class SOCAnalyst {
-        +UUID id
-        +String username
-        +String email
-        +boolean enabled
+        -UUID id
+        -String username
+        -String email
+        -boolean enabled
         +isEnabled() boolean
     }
 
     class AlertHistoryEntry {
-        +UUID id
-        +String changeType
-        +String previousValue
-        +String newValue
-        +UUID changedByAnalystId
-        +String justification
-        +LocalDateTime changedAt
-        +describeChange() String
+        -UUID id
+        -UUID alertId
+        -UUID changedByAnalystId
+        -AlertChangeType changeType
+        -String previousValue
+        -String newValue
+        -String justification
+        -Instant changedAt
     }
 
-    EventSource "1" --> "0..*" SecurityEvent : sends
-    SecurityEvent "1..*" -- "0..*" Alert : evidence for
-    DetectionRule "1" --> "0..*" Alert : triggers
-    SOCAnalyst "0..1" --> "0..*" Alert : assigned to
+    class AlertStatus {
+        <<enumeration>>
+        NEW
+        IN_PROGRESS
+        RESOLVED
+    }
+
+    class Severity {
+        <<enumeration>>
+        LOW
+        MEDIUM
+        HIGH
+    }
+
+    class AlertChangeType {
+        <<enumeration>>
+        STATUS_CHANGED
+        SEVERITY_REVIEWED
+    }
+
+    EventSource "1" -- "0..*" SecurityEvent : originates
+    DetectionRule "1" -- "0..*" Alert : triggers
+    Alert "0..*" -- "1..*" SecurityEvent : cites as evidence
+    SOCAnalyst "0..1" -- "0..*" Alert : is assigned to
     Alert "1" *-- "0..*" AlertHistoryEntry : contains
+    SOCAnalyst "1" -- "0..*" AlertHistoryEntry : authors
 ```
 
-## 3. Class Responsibilities
+## Responsibilities
 
-### EventSource
+- **React** displays alert data and available actions. It sends the requested operation to the API.
+- **The backend application service** obtains the analyst identifier from the authenticated session, checks permission, and supplies the time of the operation. It saves the alert and the resulting history entry in one transaction. Concurrent updates to the same alert must be serialized or checked for conflicts so each history entry reflects the actual previous value.
+- **`Alert`** validates status transitions and severity reviews. It returns a history entry for each successful change. The documented starting transition is `NEW` to `IN_PROGRESS`. The full transition table remains a design decision.
+- **`SOCAnalyst`** represents an analyst account. Spring Security handles authentication and access checks. Credential storage and the final permission model are defined in the security design.
+- **The detection service** evaluates stored, distinct events. For the MVP rule, it groups events by source and IP and measures the time window using `occurredAt`. New alerts start in `NEW` with the triggering rule and evidence attached.
 
-Represents an external application sending security events.
+## Modeling notes
 
-Methods:
-- `enable()` — Activates the event source.
-- `disable()` — Disables the event source.
-- `isActive()` — Returns its current activation state.
-
-### SecurityEvent
-
-Represents a collected security event.
-
-Methods:
-- `isOfType(String type)` — Checks whether the event matches a specified event type.
-
-Security events should remain unchanged after ingestion.
-
-### DetectionRule
-
-Defines the configuration used to detect suspicious behavior.
-
-Methods:
-- `appliesTo(String eventType)` — Checks whether the rule applies to an event type.
-- `thresholdReached(int count)` — Checks whether a matching event count reaches the configured threshold.
-- `enable()` — Activates the rule.
-- `disable()` — Deactivates the rule.
-
-The detection service will handle time windows, event grouping, and rule execution.
-
-### Alert
-
-Represents a detected suspicious activity.
-
-Methods:
-- `changeStatus(...)` — Changes the alert status and records the modification.
-- `reviewSeverity(...)` — Updates the reviewed severity and records the justification.
-- `addEvidence(...)` — Associates a security event with the alert.
-
-The initial severity is preserved.
-
-### SOCAnalyst
-
-Represents an analyst who investigates and manages alerts.
-
-Methods:
-- `isEnabled()` — Checks whether the analyst account is enabled.
-
-Authentication and authorization will be implemented separately.
-
-### AlertHistoryEntry
-
-Represents one modification made to an alert.
-
-Methods:
-- `describeChange()` — Returns a readable description of the modification.
-
-History entries should be immutable after creation.
-
-## 4. Relationships
-
-- One EventSource can send multiple SecurityEvents.
-- One SecurityEvent can support multiple Alerts.
-- Each Alert must reference at least one SecurityEvent.
-- One DetectionRule can generate multiple Alerts.
-- Each Alert is generated by one DetectionRule.
-- One SOCAnalyst can be assigned multiple Alerts.
-- Each Alert can have zero or one assigned analyst.
-- One Alert contains multiple AlertHistoryEntry records.
-
-## 5. Design Decisions
-
-- Relationships can be implemented using identifiers instead of direct Java object references when appropriate.
-- Alert owns its history collection.
-- AlertHistoryEntry stores the analyst identifier without directly referencing SOCAnalyst.
-- Status and severity values will be constrained to allowed values.
-- Status transitions must be validated.
-- Every alert modification must produce a history entry.
-- Authentication and detection orchestration will be handled by separate services.
-- Java enums, constructors, accessors, and persistence annotations will be refined during implementation.
-
-## 6. Notes
-
-This is a preliminary class diagram.
-
-Service classes, controllers, repositories, DTOs, and database mappings are intentionally excluded and will be addressed in the architecture design.
+- The string `EventSource.id` is the registered value supplied as `sourceId`, for example `shopdemo`. `SecurityEvent.id` is the separate internal UUID returned by CyberGuard.
+- `SecurityEvent` and `AlertHistoryEntry` are immutable after creation.
+- `reviewedSeverity` is optional. `effectiveSeverity()` returns `reviewedSeverity` when present and `initialSeverity` otherwise. A severity history entry records the effective value before and after the review.
+- `assignedAnalystId` and the justification for a status change are optional. A severity review requires a nonblank justification.
+- The diagram shows the history relationship. The service can load history separately when displaying it.
