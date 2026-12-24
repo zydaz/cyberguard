@@ -98,7 +98,7 @@ An external application authorized to submit security events to CyberGuard for p
    - Severity
    - Detection timestamp
    - Investigation status
-5. The analyst filters the alerts by severity or status.
+5. The analyst can filter the alerts by severity or status and sort them by severity.
 6. CyberGuard displays the matching results.
 
 ### Alternative Flows
@@ -200,10 +200,9 @@ Simply consulting alerts does not modify their investigation status.
    - IN_PROGRESS
    - RESOLVED
 4. The analyst confirms the change.
-5. CyberGuard validates the requested status transition.
-6. CyberGuard saves the new status.
-7. The system records who made the change and when.
-8. CyberGuard displays the updated alert information.
+5. The backend checks the authenticated analyst's permission and validates the requested transition. For example, starting an investigation moves an alert from `NEW` to `IN_PROGRESS`.
+6. CyberGuard saves the new status and its history entry in the same transaction. The entry records the analyst associated with the session, the previous status, the new status, and the time of the change.
+7. CyberGuard displays the updated alert information.
 
 ### Alternative Flows
 
@@ -249,24 +248,27 @@ Simply consulting alerts does not modify their investigation status.
 
 ### Main Flow
 
-1. The external application generates a security event.
+1. The external application generates a security event and assigns it an `externalEventId` that is unique within that source. Each new occurrence receives its own identifier.
 2. The application sends the event to CyberGuard using an authenticated API request.
-3. CyberGuard verifies the application's authorization.
+3. CyberGuard authenticates the application and verifies that it can submit events for the supplied `sourceId`.
 4. CyberGuard validates the event data.
-5. CyberGuard stores the valid security event.
-6. CyberGuard returns a successful response with an event identifier.
-7. The stored event becomes available for subsequent security analysis.
+5. CyberGuard stores the valid event under the unique pair `(sourceId, externalEventId)`. This constraint also applies when two requests arrive at the same time.
+6. After storage succeeds, CyberGuard returns its internal event identifier.
+7. The stored event becomes available for detection and counts once toward each applicable rule.
 
 ### Example Event
 
 ```json
 {
   "sourceId": "shopdemo",
+  "externalEventId": "login-001",
   "sourceIp": "203.0.113.15",
   "eventType": "LOGIN_FAILED",
   "occurredAt": "2026-12-24T10:30:00Z"
 }
 ```
+
+If ShopDemo times out waiting for a response, it resends the same event with `login-001`. A second failed login is a new event and receives a new identifier, even if the IP address is the same.
 
 ### Alternative Flows
 
@@ -289,9 +291,20 @@ Simply consulting alerts does not modify their investigation status.
 2. The system returns an appropriate error.
 3. The event is not acknowledged as successfully stored.
 
+**AF-04 — Retry of a stored event**
+
+1. The application resends the same event with the same `sourceId` and `externalEventId`.
+2. CyberGuard returns success with the original internal event identifier.
+3. The retry leaves the stored event, detection counts, and alerts unchanged.
+
+**AF-05 — Identifier reused for different event data**
+
+1. The application reuses the same pair of identifiers but changes event data such as `occurredAt` or `sourceIp`.
+2. CyberGuard returns a conflict. The original event and its detection results are preserved.
+
 ### Postconditions
 
-**Success:** The security event is stored and available for analysis.
+**Success:** Exactly one event exists for the submitted pair of identifiers. An identical retry returns the same internal identifier.
 
 **Failure:** No valid event is recorded as successfully ingested.
 
@@ -310,6 +323,14 @@ The initial CyberGuard version will include:
 
 The detection engine will be an internal system process operating on collected events. Its detailed behavior will be defined in the functional requirements.
 
+### Proposed MVP acceptance scenario
+
+1. ShopDemo submits four distinct `LOGIN_FAILED` events from the same IP address within four minutes. CyberGuard stores all four. This rule has produced zero alerts.
+2. ShopDemo resends the fourth event after a timeout. The count stays at four.
+3. A fifth distinct failure arrives from the same source and IP less than five minutes after the first. CyberGuard creates one `HIGH` alert in the `NEW` state and links all five events as evidence.
+4. An analyst opens the alert and sees the five events. Its status remains `NEW` until the analyst starts the investigation.
+5. The analyst starts the investigation. The alert moves to `IN_PROGRESS`, and its history shows who made that change and when.
+
 ## 10. Out of Scope
 
 The following features are excluded from the initial MVP:
@@ -327,9 +348,8 @@ Before implementation, the team must define:
 - The supported security event types.
 - The required and optional event fields.
 - The authorization model for analysts and external applications.
-- The permitted alert status transitions.
-- The rules used to generate alerts.
-- The handling of duplicate or repeated events.
+- The full set of permitted alert status transitions.
+- The final detection thresholds and when a rule can generate another alert after its first one.
 - Data retention and sensitive information protection.
 
 These decisions will be refined during requirements and domain modeling.
