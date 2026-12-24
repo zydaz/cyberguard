@@ -185,6 +185,13 @@ Simply consulting alerts does not modify their investigation status.
 
 **Trigger:** The analyst decides to update an alert.
 
+### Secondary Flow — Review Alert Severity
+
+1. The analyst opens the alert and selects a new severity.
+2. The analyst enters a justification and confirms the review.
+3. CyberGuard checks the analyst's permission and validates the severity and justification.
+4. CyberGuard saves the reviewed severity and its history entry in one transaction. The entry records the analyst, previous effective severity, new severity, justification, and time.
+5. CyberGuard displays the updated severity and preserves the initial severity.
 ### Preconditions
 
 - The analyst is authenticated.
