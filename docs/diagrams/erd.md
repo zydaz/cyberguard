@@ -1,22 +1,76 @@
 # CyberGuard — Entity Relationship Diagram
 
-## PostgreSQL schema design
+**Version:** 0.2 — Draft
+
+## 1. Purpose
+
+This document defines the initial PostgreSQL database schema for CyberGuard.
+
+The schema supports:
+
+- User authentication and role-based authorization.
+- Secure external application authentication.
+- Security event collection and storage.
+- Rule-based threat detection.
+- Security alert management.
+- Alert investigation and audit history.
+
+The design follows the Domain Model v0.3 and UML Class Diagram v0.5.
+
+## 2. PostgreSQL Schema Design
 
 ```mermaid
 erDiagram
+    APP_USER ||--o{ USER_ROLE : has
+    ROLE ||--o{ USER_ROLE : grants
+
+    APP_USER |o--o{ ALERT : assigned_to
+    APP_USER ||--o{ ALERT_HISTORY_ENTRY : authors
+
+    EVENT_SOURCE ||--o{ API_CREDENTIAL : owns
     EVENT_SOURCE ||--o{ SECURITY_EVENT : originates
+
     DETECTION_RULE ||--o{ ALERT : triggers
+
     ALERT ||--|{ ALERT_EVIDENCE : contains
     SECURITY_EVENT ||--o{ ALERT_EVIDENCE : supports
-    SOC_ANALYST |o--o{ ALERT : is_assigned_to
+
     ALERT ||--o{ ALERT_HISTORY_ENTRY : contains
-    SOC_ANALYST ||--o{ ALERT_HISTORY_ENTRY : authors
+
+    APP_USER {
+        uuid id PK
+        text username UK
+        text email UK
+        text password_hash
+        boolean enabled
+        timestamptz created_at
+    }
+
+    ROLE {
+        uuid id PK
+        text name UK
+    }
+
+    USER_ROLE {
+        uuid user_id PK,FK
+        uuid role_id PK,FK
+    }
 
     EVENT_SOURCE {
         text id PK
         text name
         boolean active
         timestamptz created_at
+    }
+
+    API_CREDENTIAL {
+        uuid id PK
+        text source_id FK
+        text key_id UK
+        text secret_hash
+        boolean revoked
+        timestamptz created_at
+        timestamptz expires_at "nullable"
     }
 
     SECURITY_EVENT {
@@ -42,7 +96,7 @@ erDiagram
     ALERT {
         uuid id PK
         uuid detection_rule_id FK
-        uuid assigned_analyst_id FK "nullable"
+        uuid assigned_user_id FK "nullable"
         text status
         text initial_severity
         text reviewed_severity "nullable"
@@ -50,48 +104,259 @@ erDiagram
     }
 
     ALERT_EVIDENCE {
-        uuid alert_id PK, FK
-        uuid event_id PK, FK
-    }
-
-    SOC_ANALYST {
-        uuid id PK
-        text username UK
-        text email
-        boolean enabled
+        uuid alert_id PK,FK
+        uuid event_id PK,FK
     }
 
     ALERT_HISTORY_ENTRY {
         uuid id PK
         uuid alert_id FK
-        uuid changed_by_analyst_id FK
+        uuid changed_by_user_id FK
         text change_type
         text previous_value
         text new_value
-        text justification "nullable for status changes"
+        text justification "nullable"
         timestamptz changed_at
     }
 ```
 
-## Required constraints
+## 3. Table Responsibilities
 
-| Table | Constraint or invariant |
+### APP_USER
+
+Stores CyberGuard user accounts.
+
+Each user has:
+
+- A unique identifier.
+- A unique username.
+- A unique email address.
+- A securely hashed password.
+- An account activation status.
+- A creation timestamp.
+
+Passwords must never be stored in plaintext.
+
+The database table is named `APP_USER` rather than `USER` to avoid confusion with PostgreSQL's special SQL identifier `USER`.
+
+### ROLE
+
+Stores application roles.
+
+Initial MVP role:
+
+- `SOC_ANALYST`
+
+Future roles may include:
+
+- `SOC_ADMIN`
+- `VIEWER`
+
+Additional roles are not required for the initial MVP.
+
+### USER_ROLE
+
+Represents the many-to-many relationship between users and roles.
+
+A user may have multiple roles, and a role may belong to multiple users.
+
+The composite primary key `(user_id, role_id)` prevents duplicate assignments.
+
+Each active user must have at least one role, enforced by the application workflow.
+
+### EVENT_SOURCE
+
+Represents an external application registered in CyberGuard.
+
+Example:
+
+`id = "shopdemo"`
+
+An EventSource may send multiple SecurityEvents and own multiple API credentials.
+
+### API_CREDENTIAL
+
+Stores authentication credential metadata for external applications.
+
+Each credential includes:
+
+- A unique key identifier.
+- A protected secret hash.
+- Its owning EventSource.
+- A creation timestamp.
+- An optional expiration timestamp.
+- A revocation flag.
+
+Raw API secrets must never be stored in the database.
+
+A revoked, expired, or otherwise unauthorized credential must not permit event submission.
+
+### SECURITY_EVENT
+
+Stores events received from authorized external applications.
+
+Each event belongs to exactly one EventSource.
+
+The combination `(source_id, external_event_id)` uniquely identifies an event within its source.
+
+Security events must remain immutable after ingestion.
+
+### DETECTION_RULE
+
+Stores the configuration of security detection rules.
+
+Example MVP rule:
+
+| Property | Value |
 |---|---|
-| `security_event` | `UNIQUE (source_id, external_event_id)`. Both columns are required. On conflict, compare the submitted event data with the stored event. An identical retry gets the existing internal ID. Different data produces a conflict. |
-| `detection_rule` | `threshold` and `window_seconds` must be positive. Once a rule has triggered an alert, create a new rule record for changes to its detection criteria so existing alerts keep their original rule context. |
-| `alert` | `status` is `NEW`, `IN_PROGRESS`, or `RESOLVED`. `initial_severity` and any `reviewed_severity` must be `LOW`, `MEDIUM`, or `HIGH`. `assigned_analyst_id` is optional. |
-| `alert_evidence` | Composite primary key `(alert_id, event_id)`. This prevents linking the same event twice to one alert. |
-| `alert_history_entry` | `change_type` is `STATUS_CHANGED` or `SEVERITY_REVIEWED`. A severity review requires a nonblank justification. Each row references one alert and one analyst. History entries are append-only. |
+| Event type | LOGIN_FAILED |
+| Threshold | 5 |
+| Time window | 300 seconds |
+| Grouping | Same source and IP |
+| Initial severity | HIGH |
 
-## Transaction boundaries
+The detection engine will evaluate stored events using these parameters.
 
-- Acknowledge ingestion only after the event is stored. Schedule or perform detection for newly stored events so an identical retry cannot count as a new failure.
-- Create an alert and its evidence rows in one transaction. The application requires at least one evidence row before committing the alert. The foreign keys in the join table enforce that each link references an existing alert and event.
-- Save an analyst's change and its history entry in one transaction. Preserve references to the original evidence, triggering rule, and analyst while they are required by the retention policy.
+### ALERT
 
-## Query indexes
+Stores security alerts generated by detection rules.
 
-- `security_event (source_id, event_type, source_ip, occurred_at)` supports the MVP detection query.
-- `alert_history_entry (alert_id, changed_at)` supports loading an alert's change history.
+Each alert:
 
-The final credential storage and retention model will be documented alongside the database migrations.
+- References one DetectionRule.
+- Starts with status `NEW`.
+- Has an initial severity.
+- May have a reviewed severity.
+- May be assigned to one User.
+- References its supporting security events through ALERT_EVIDENCE.
+
+### ALERT_EVIDENCE
+
+Represents the many-to-many relationship between alerts and security events.
+
+One alert can reference multiple events.
+
+One event can support multiple alerts.
+
+The composite primary key `(alert_id, event_id)` prevents duplicate evidence links.
+
+### ALERT_HISTORY_ENTRY
+
+Stores the history of alert modifications.
+
+Each entry records:
+
+- The associated alert.
+- The user who made the modification.
+- The modification type.
+- Previous and new values.
+- Timestamp.
+- Justification when required.
+
+History entries must be append-only.
+
+## 4. Required Database Constraints
+
+| Table | Constraint |
+|---|---|
+| `app_user` | `username` and `email` must be unique. `password_hash` is required. |
+| `role` | `name` must be unique. |
+| `user_role` | Composite primary key `(user_id, role_id)`. Both columns are foreign keys. |
+| `api_credential` | `key_id` must be unique. Each credential references an existing EventSource. |
+| `security_event` | `UNIQUE (source_id, external_event_id)`. Required event fields must not be null. |
+| `detection_rule` | `threshold > 0` and `window_seconds > 0`. |
+| `alert` | Status must be NEW, IN_PROGRESS, or RESOLVED. Severity must be LOW, MEDIUM, or HIGH. |
+| `alert_evidence` | Composite primary key `(alert_id, event_id)`. |
+| `alert_history_entry` | Every entry references an existing alert and user. Severity reviews require a nonblank justification. |
+
+Additional rules:
+
+- Primary keys must not be null.
+- Required timestamps must not be null.
+- An alert cannot reference a nonexistent detection rule.
+- Every committed alert must have at least one evidence event.
+- A user assignment is optional.
+- Historical records must not be silently overwritten.
+- Changes to detection criteria after a rule has produced alerts require a new rule record, preserving the original detection context.
+
+Some business invariants, such as requiring at least one evidence row per alert or at least one role per active user, must be enforced by transactional application logic or additional database mechanisms. Ordinary foreign keys alone do not guarantee them.
+
+## 5. Authentication and Authorization
+
+### Human Users
+
+Human users authenticate through Spring Security.
+
+The backend must:
+
+1. Verify the submitted credentials.
+2. Reject invalid credentials.
+3. Reject disabled accounts.
+4. Identify the authenticated user.
+5. Check the user's roles and permissions before protected operations.
+
+React must not be trusted to enforce authorization.
+
+### External Applications
+
+External applications authenticate using API credentials.
+
+The backend must:
+
+1. Identify the submitted API credential.
+2. Verify its secret securely.
+3. Check expiration and revocation.
+4. Verify that the credential belongs to the requested EventSource.
+5. Reject unauthorized event submissions.
+
+## 6. Transaction Boundaries
+
+### Event Ingestion
+
+- Authenticate the external application.
+- Validate the event.
+- Store new events using the unique `(source_id, external_event_id)` constraint.
+- For an identical retry, return the existing internal event identifier without counting the event again.
+- For conflicting event data with the same identifiers, reject the request.
+- Acknowledge successful ingestion only after the event has been persisted.
+
+### Alert Creation
+
+- Evaluate the stored event against applicable detection rules.
+- Generate an alert when a rule is triggered.
+- Persist the alert and its evidence links atomically.
+- Prevent duplicate alerts for the same detection occurrence.
+
+The exact duplicate-alert prevention mechanism remains to be designed.
+
+### Alert Modification
+
+- Authenticate and authorize the user.
+- Validate the requested status or severity change.
+- Update the alert.
+- Create the corresponding AlertHistoryEntry.
+- Persist both changes in one transaction.
+
+Concurrent modifications must be protected against lost updates.
+
+## 7. Recommended Database Indexes
+
+| Table | Index | Purpose |
+|---|---|---|
+| `security_event` | `(source_id, event_type, source_ip, occurred_at)` | Efficient detection queries |
+| `alert` | `(status, detected_at)` | Alert dashboard filtering |
+| `alert` | `(assigned_user_id)` | Assigned alert lookup |
+| `alert_history_entry` | `(alert_id, changed_at)` | Investigation history |
+| `alert_evidence` | `(event_id)` | Finding alerts associated with an event |
+| `api_credential` | `(source_id)` | Finding credentials belonging to a source |
+
+Unique constraints already create supporting indexes in PostgreSQL, so duplicate indexes should be avoided.
+
+## 8. Data Integrity and Retention
+
+- Security events must not be modified after successful ingestion.
+- Alert history entries must remain immutable.
+- Foreign key constraints must protect referential integrity.
+- Deletion of users, sources, detection rules, or events must not accidentally destroy required investigation evidence.
+- Password hashes and API credential hashes must remain protected.
+- Database backups and
